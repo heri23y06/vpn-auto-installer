@@ -1,69 +1,47 @@
 #!/usr/bin/env bash
-# vpn_auto_installer.sh
-# Lightweight auto installer for tunneling services (Optimized for 1GB RAM VPS)
-# Supports: Debian 10+, Ubuntu 20.04+
-# Protocols: SSH (Plain + WS TLS/Non-TLS), SSH UDP (BadVPN 7100-7300), VLESS, VMESS, TROJAN (via Xray)
-
 set -euo pipefail
-export DEBIAN_FRONTEND=noninteractive
-LOGFILE="/var/log/vpn_installer.log"
-mkdir -p /var/log
-exec > >(tee -a "$LOGFILE") 2>&1
 
-#########################
-# Global Variables & Ports
-#########################
-OS=""
-VERSION_ID=""
-DOMAIN_FILE="/etc/xray/domain"
-DOMAIN=""
-[[ -f "$DOMAIN_FILE" ]] && DOMAIN=$(cat "$DOMAIN_FILE")
+# ==============================================================================
+# VPN AUTO INSTALLER (Lightweight - 1GB RAM VPS Optimized)
+# Stack: OpenSSH, BadVPN UDPGW (7100-7300), Xray-core (WS TLS/Non-TLS & gRPC)
+# ==============================================================================
 
-PORT_TLS=443
-PORT_HTTP=80
-SSH_PORT=22
-BADVPN_PORTS=(7100 7200 7300)
+RED='\033[0;31m'
+GREEN='\033[0;32m'
+YELLOW='\033[1;33m'
+CYAN='\033[0;36m'
+NC='\033[0m'
 
-CERT_CRT="/etc/ssl/certs/xray.crt"
-CERT_KEY="/etc/ssl/private/xray.key"
+XRAY_DIR="/etc/xray"
+XRAY_CONF="${XRAY_DIR}/config.json"
+DOMAIN_FILE="${XRAY_DIR}/domain"
+EXP_DB="${XRAY_DIR}/accounts.db"
+CERT_FILE="/etc/ssl/certs/xray.crt"
+KEY_FILE="/etc/ssl/private/xray.key"
 
-#########################
-# Helpers
-#########################
-info() { echo -e "\e[1;34m[INFO]\e[0m $*"; }
-warn() { echo -e "\e[1;33m[WARN]\e[0m $*"; }
-err()  { echo -e "\e[1;31m[ERROR]\e[0m $*"; }
+info()  { echo -e "${GREEN}[INFO]${NC} $1"; }
+warn()  { echo -e "${YELLOW}[WARN]${NC} $1"; }
+error() { echo -e "${RED}[ERROR]${NC} $1"; exit 1; }
 
 check_root() {
-    if [[ "$EUID" -ne 0 ]]; then
-        err "Script harus dijalankan sebagai root (sudo bash $0)"
-        exit 1
+    if [[ $EUID -ne 0 ]]; then
+        error "Skrip ini wajib dijalankan sebagai root (sudo bash install.sh)."
     fi
 }
 
-detect_os() {
-    if [[ -f /etc/os-release ]]; then
-        . /etc/os-release
-        OS=$ID
-        VERSION_ID=$VERSION_ID
+get_domain() {
+    if [[ -f "$DOMAIN_FILE" ]] && [[ -s "$DOMAIN_FILE" ]]; then
+        cat "$DOMAIN_FILE"
     else
-        err "OS tidak didukung."
-        exit 1
+        curl -s4 ifconfig.me || hostname -I | awk '{print $1}'
     fi
-    case "$OS" in
-        debian|ubuntu) info "Terdeteksi: $PRETTY_NAME" ;;
-        *) err "Hanya mendukung Debian atau Ubuntu."; exit 1 ;;
-    esac
 }
 
-#########################
-# RAM & Swap Optimization (Crucial for 1GB RAM)
-#########################
 setup_swap_and_sysctl() {
     info "Memeriksa Swap dan optimasi jaringan (TCP BBR)..."
     if [[ $(swapon --show | wc -l) -eq 0 ]]; then
         info "Membuat Swapfile 2GB untuk mencegah Out-Of-Memory..."
-        fallocate -l 2G /swapfile || dd if=/dev/zero of=/swapfile bs=1M count=2048
+        fallocate -l 2G /swapfile 2>/dev/null || dd if=/dev/zero of=/swapfile bs=1M count=2048
         chmod 600 /swapfile
         mkswap /swapfile
         if swapon /swapfile 2>/dev/null; then
@@ -72,449 +50,455 @@ setup_swap_and_sysctl() {
             warn "Swap tidak didukung di kontainer ini, melewati..."
             rm -f /swapfile
         fi
-    else
-        info "Swap sudah aktif."
     fi
 
-    cat >/etc/sysctl.d/99-vpn-tune.conf <<'EOF'
-vm.swappiness=10
+    cat >/etc/sysctl.d/99-vpn-tuning.conf <<'EOF'
+vm.swappiness=20
+vm.vfs_cache_pressure=50
 net.core.default_qdisc=fq
 net.ipv4.tcp_congestion_control=bbr
 net.ipv4.ip_forward=1
+net.ipv4.tcp_fastopen=3
+net.core.rmem_max=16777216
+net.core.wmem_max=16777216
 EOF
     sysctl --system >/dev/null 2>&1 || true
 }
 
-#########################
-# Prep & Dependencies
-#########################
-prep_system() {
+install_dependencies() {
     info "Memperbarui sistem dan memasang paket dasar..."
+    export DEBIAN_FRONTEND=noninteractive
     apt-get update -y
-    apt-get install -y curl wget sudo git lsof socat cron jq unzip tar gnupg \
+    apt-get install -y --no-install-recommends \
+        curl wget sudo git lsof socat cron jq unzip tar gnupg2 \
         ca-certificates build-essential cmake openssl uuid-runtime \
         htop net-tools dnsutils iproute2 iptables-persistent python3
 }
 
-#########################
-# OpenSSH
-#########################
-install_openssh() {
+setup_openssh() {
     info "Mengonfigurasi OpenSSH..."
     apt-get install -y openssh-server
-    sed -i "s/^#\?Port .*/Port ${SSH_PORT}/" /etc/ssh/sshd_config
-    systemctl enable --now ssh
+    cp /etc/ssh/sshd_config /etc/ssh/sshd_config.bak
+    sed -i 's/^#\?Port .*/Port 22/' /etc/ssh/sshd_config
+    sed -i 's/^#\?PermitRootLogin .*/PermitRootLogin yes/' /etc/ssh/sshd_config
+    sed -i 's/^#\?PasswordAuthentication .*/PasswordAuthentication yes/' /etc/ssh/sshd_config
+    grep -q "^/bin/false$" /etc/shells || echo "/bin/false" >> /etc/shells
+    systemctl enable --now ssh 2>/dev/null || systemctl enable --now sshd 2>/dev/null || true
+    systemctl restart ssh 2>/dev/null || systemctl restart sshd 2>/dev/null || true
 }
 
-#########################
-# BadVPN UDPGW (Multi-port 7100, 7200, 7300)
-#########################
 install_badvpn() {
-    info "Memasang BadVPN UDPGW untuk port ${BADVPN_PORTS[*]}..."
-    if [[ ! -f /usr/local/bin/badvpn-udpgw ]]; then
-        rm -rf /opt/badvpn-build
-        mkdir -p /opt/badvpn-build
-        git clone --depth 1 https://github.com/ambrop72/badvpn.git /opt/badvpn-build
-        mkdir -p /opt/badvpn-build/build
-        cd /opt/badvpn-build/build
+    info "Memasang BadVPN UDPGW untuk port 7100 7200 7300..."
+    if [[ ! -x /usr/local/bin/badvpn-udpgw ]]; then
+        cd /tmp
+        rm -rf badvpn
+        git clone --depth 1 https://github.com/ambrop72/badvpn.git
+        mkdir -p badvpn/build && cd badvpn/build
         cmake .. -DBUILD_NOTHING_BY_DEFAULT=1 -DBUILD_UDPGW=1
-        # Gunakan -j1 agar hemat RAM saat kompilasi di VPS 1GB
-        make -j1
+        make -j"$(nproc)"
         install -m 755 udpgw/badvpn-udpgw /usr/local/bin/badvpn-udpgw
-        cd /root && rm -rf /opt/badvpn-build
+        cd /root && rm -rf /tmp/badvpn
     fi
 
-    cat >/etc/systemd/system/badvpn@.service <<'EOF'
+    cat >/etc/systemd/system/badvpn-udpgw@.service <<'EOF'
 [Unit]
-Description=BadVPN UDPGW Service on port %i
+Description=BadVPN UDPGW on port %i
 After=network.target
 
 [Service]
 Type=simple
-ExecStart=/usr/local/bin/badvpn-udpgw --listen-addr 127.0.0.1:%i --max-clients 512 --max-connections-for-client 10
+ExecStart=/usr/local/bin/badvpn-udpgw --listen-addr 127.0.0.1:%i --max-clients 512 --max-connections-for-client 8
 Restart=always
 RestartSec=3
-LimitNOFILE=65535
 
 [Install]
 WantedBy=multi-user.target
 EOF
 
     systemctl daemon-reload
-    for port in "${BADVPN_PORTS[@]}"; do
-        systemctl enable --now "badvpn@${port}.service"
+    for port in 7100 7200 7300; do
+        systemctl enable --now "badvpn-udpgw@${port}.service" 2>/dev/null || true
     done
-    info "BadVPN aktif pada port: ${BADVPN_PORTS[*]}"
+    info "BadVPN aktif pada port: 7100 7200 7300"
 }
 
-#########################
-# Self-Signed Fallback Cert (Agar Xray langsung jalan sebelum domain diset)
-#########################
-generate_fallback_cert() {
-    mkdir -p /etc/ssl/certs /etc/ssl/private
-    if [[ ! -f "$CERT_CRT" || ! -f "$CERT_KEY" ]]; then
-        info "Membuat sertifikat TLS sementara..."
-        openssl req -x509 -nodes -days 3650 -newkey ec:<(openssl ecparam -name prime256v1) \
-            -keyout "$CERT_KEY" -out "$CERT_CRT" -subj "/CN=localhost" >/dev/null 2>&1
+generate_xray_config() {
+    mkdir -p "$XRAY_DIR" /var/log/xray /etc/ssl/private
+    touch "$EXP_DB"
+
+    if [[ ! -f "$CERT_FILE" ]] || [[ ! -f "$KEY_FILE" ]]; then
+        openssl req -x509 -nodes -days 3650 -newkey rsa:2048 \
+            -keyout "$KEY_FILE" -out "$CERT_FILE" \
+            -subj "/CN=localhost" >/dev/null 2>&1
     fi
-}
 
-#########################
-# Xray-core (VLESS, VMess, Trojan, SSH WS)
-#########################
-install_xray() {
-    info "Memasang Xray-core (All-in-One: VLESS, VMess, Trojan, SSH WS)..."
-    local arch="64"
-    [[ "$(uname -m)" == "aarch64" ]] && arch="arm64-v8a"
+    local default_uuid
+    default_uuid=$(uuidgen)
 
-    local xray_ver
-    xray_ver=$(curl -fsSL https://api.github.com/repos/XTLS/Xray-core/releases/latest | jq -r .tag_name)
-    mkdir -p /tmp/xray && cd /tmp/xray
-    curl -fsSL "https://github.com/XTLS/Xray-core/releases/download/${xray_ver}/Xray-linux-${arch}.zip" -o xray.zip
-    unzip -o xray.zip >/dev/null
-    install -m 755 xray /usr/local/bin/xray
-    mkdir -p /etc/xray /var/log/xray
-    cd /root && rm -rf /tmp/xray
-
-    generate_fallback_cert
-
-    # Konfigurasi Xray dengan VLESS fallbacks ke path WS masing-masing protokol
-    cat >/etc/xray/config.json <<EOF
+    cat >"$XRAY_CONF" <<EOF
 {
   "log": {
+    "loglevel": "warning",
     "access": "/var/log/xray/access.log",
-    "error": "/var/log/xray/error.log",
-    "loglevel": "warning"
+    "error": "/var/log/xray/error.log"
   },
   "inbounds": [
     {
-      "tag": "main-tls",
-      "port": ${PORT_TLS},
+      "tag": "tls-entry",
+      "port": 443,
+      "protocol": "dokodemo-door",
+      "settings": {
+        "address": "127.0.0.1",
+        "port": 10000,
+        "network": "tcp"
+      },
+      "sniffing": {
+        "enabled": true,
+        "destOverride": ["http", "tls"]
+      }
+    },
+    {
+      "tag": "http-entry",
+      "port": 80,
+      "protocol": "dokodemo-door",
+      "settings": {
+        "address": "127.0.0.1",
+        "port": 20000,
+        "network": "tcp"
+      },
+      "sniffing": {
+        "enabled": true,
+        "destOverride": ["http"]
+      }
+    },
+    {
+      "tag": "vless-ws-tls",
+      "listen": "127.0.0.1",
+      "port": 10000,
+      "protocol": "vless",
+      "settings": {
+        "clients": [
+          { "id": "${default_uuid}", "email": "default-vless" }
+        ],
+        "decryption": "none",
+        "fallbacks": [
+          { "path": "/ssh", "dest": 22 },
+          { "path": "/vmess", "dest": 10001 },
+          { "path": "/trojan", "dest": 10002 },
+          { "alpn": "h2", "dest": 10003 },
+          { "dest": 22 }
+        ]
+      },
+      "streamSettings": {
+        "network": "ws",
+        "security": "tls",
+        "tlsSettings": {
+          "alpn": ["h2", "http/1.1"],
+          "certificates": [
+            { "certificateFile": "${CERT_FILE}", "keyFile": "${KEY_FILE}" }
+          ]
+        },
+        "wsSettings": { "path": "/vless" }
+      }
+    },
+    {
+      "tag": "vmess-ws-tls",
+      "listen": "127.0.0.1",
+      "port": 10001,
+      "protocol": "vmess",
+      "settings": {
+        "clients": [
+          { "id": "${default_uuid}", "alterId": 0, "email": "default-vmess" }
+        ]
+      },
+      "streamSettings": {
+        "network": "ws",
+        "security": "none",
+        "wsSettings": { "path": "/vmess" }
+      }
+    },
+    {
+      "tag": "trojan-ws-tls",
+      "listen": "127.0.0.1",
+      "port": 10002,
+      "protocol": "trojan",
+      "settings": {
+        "clients": [
+          { "password": "${default_uuid}", "email": "default-trojan" }
+        ]
+      },
+      "streamSettings": {
+        "network": "ws",
+        "security": "none",
+        "wsSettings": { "path": "/trojan" }
+      }
+    },
+    {
+      "tag": "grpc-dispatcher",
+      "listen": "127.0.0.1",
+      "port": 10003,
       "protocol": "vless",
       "settings": {
         "clients": [],
         "decryption": "none",
         "fallbacks": [
-          { "path": "/vless", "dest": 10001 },
-          { "path": "/vmess", "dest": 10002 },
-          { "path": "/trojan", "dest": 10003 },
-          { "path": "/ssh", "dest": 10004 }
+          { "path": "/vless-grpc", "dest": 10011 },
+          { "path": "/vmess-grpc", "dest": 10012 },
+          { "path": "/trojan-grpc", "dest": 10013 }
         ]
       },
       "streamSettings": {
         "network": "tcp",
-        "security": "tls",
-        "tlsSettings": {
-          "alpn": ["h2", "http/1.1"],
-          "certificates": [
-            {
-              "certificateFile": "${CERT_CRT}",
-              "keyFile": "${CERT_KEY}"
-            }
-          ]
-        }
+        "security": "none"
       }
     },
     {
-      "tag": "http-ws",
-      "port": ${PORT_HTTP},
-      "protocol": "dokodemo-door",
-      "settings": {
-        "address": "127.0.0.1",
-        "port": 10004,
-        "network": "tcp"
-      },
-      "streamSettings": {
-        "network": "ws",
-        "wsSettings": { "path": "/ssh" }
-      }
-    },
-    {
-      "tag": "vless-ws",
+      "tag": "vless-grpc",
       "listen": "127.0.0.1",
-      "port": 10001,
+      "port": 10011,
       "protocol": "vless",
       "settings": {
-        "clients": [],
+        "clients": [
+          { "id": "${default_uuid}", "email": "default-vless" }
+        ],
         "decryption": "none"
       },
       "streamSettings": {
+        "network": "grpc",
+        "security": "none",
+        "grpcSettings": { "serviceName": "vless-grpc" }
+      }
+    },
+    {
+      "tag": "vmess-grpc",
+      "listen": "127.0.0.1",
+      "port": 10012,
+      "protocol": "vmess",
+      "settings": {
+        "clients": [
+          { "id": "${default_uuid}", "alterId": 0, "email": "default-vmess" }
+        ]
+      },
+      "streamSettings": {
+        "network": "grpc",
+        "security": "none",
+        "grpcSettings": { "serviceName": "vmess-grpc" }
+      }
+    },
+    {
+      "tag": "trojan-grpc",
+      "listen": "127.0.0.1",
+      "port": 10013,
+      "protocol": "trojan",
+      "settings": {
+        "clients": [
+          { "password": "${default_uuid}", "email": "default-trojan" }
+        ]
+      },
+      "streamSettings": {
+        "network": "grpc",
+        "security": "none",
+        "grpcSettings": { "serviceName": "trojan-grpc" }
+      }
+    },
+    {
+      "tag": "vless-ws-ntls",
+      "listen": "127.0.0.1",
+      "port": 20000,
+      "protocol": "vless",
+      "settings": {
+        "clients": [
+          { "id": "${default_uuid}", "email": "default-vless" }
+        ],
+        "decryption": "none",
+        "fallbacks": [
+          { "path": "/ssh", "dest": 22 },
+          { "path": "/vmess", "dest": 20001 },
+          { "path": "/trojan", "dest": 20002 },
+          { "dest": 22 }
+        ]
+      },
+      "streamSettings": {
         "network": "ws",
+        "security": "none",
         "wsSettings": { "path": "/vless" }
       }
     },
     {
-      "tag": "vmess-ws",
+      "tag": "vmess-ws-ntls",
       "listen": "127.0.0.1",
-      "port": 10002,
+      "port": 20001,
       "protocol": "vmess",
       "settings": {
-        "clients": []
+        "clients": [
+          { "id": "${default_uuid}", "alterId": 0, "email": "default-vmess" }
+        ]
       },
       "streamSettings": {
         "network": "ws",
+        "security": "none",
         "wsSettings": { "path": "/vmess" }
       }
     },
     {
-      "tag": "trojan-ws",
+      "tag": "trojan-ws-ntls",
       "listen": "127.0.0.1",
-      "port": 10003,
+      "port": 20002,
       "protocol": "trojan",
       "settings": {
-        "clients": []
+        "clients": [
+          { "password": "${default_uuid}", "email": "default-trojan" }
+        ]
       },
       "streamSettings": {
         "network": "ws",
+        "security": "none",
         "wsSettings": { "path": "/trojan" }
-      }
-    },
-    {
-      "tag": "ssh-ws",
-      "listen": "127.0.0.1",
-      "port": 10004,
-      "protocol": "dokodemo-door",
-      "settings": {
-        "address": "127.0.0.1",
-        "port": ${SSH_PORT},
-        "network": "tcp"
-      },
-      "streamSettings": {
-        "network": "ws",
-        "wsSettings": { "path": "/ssh" }
       }
     }
   ],
   "outbounds": [
     { "protocol": "freedom", "tag": "direct" },
     { "protocol": "blackhole", "tag": "blocked" }
-  ]
+  ],
+  "routing": {
+    "rules": [
+      { "type": "field", "ip": ["geoip:private"], "outboundTag": "blocked" }
+    ]
+  }
 }
 EOF
+}
+
+install_xray() {
+    info "Memasang Xray-core (All-in-One: WS TLS/Non-TLS, gRPC, SSH WS)..."
+    local arch
+    case "$(uname -m)" in
+        x86_64|amd64) arch="64" ;;
+        aarch64|arm64) arch="arm64-v8a" ;;
+        *) error "Arsitektur $(uname -m) tidak didukung." ;;
+    esac
+
+    local tmp_dir
+    tmp_dir=$(mktemp -d)
+    wget -qO "${tmp_dir}/xray.zip" "https://github.com/XTLS/Xray-core/releases/latest/download/Xray-linux-${arch}.zip"
+    unzip -q "${tmp_dir}/xray.zip" -d "${tmp_dir}"
+    install -m 755 "${tmp_dir}/xray" /usr/local/bin/xray
+    mkdir -p /usr/local/share/xray
+    install -m 644 "${tmp_dir}/geoip.dat" /usr/local/share/xray/geoip.dat
+    install -m 644 "${tmp_dir}/geosite.dat" /usr/local/share/xray/geosite.dat
+    rm -rf "$tmp_dir"
+
+    [[ -f "$XRAY_CONF" ]] || generate_xray_config
 
     cat >/etc/systemd/system/xray.service <<'EOF'
 [Unit]
 Description=Xray Service
+Documentation=https://github.com/xtls
 After=network.target nss-lookup.target
 
 [Service]
 User=root
+CapabilityBoundingSet=CAP_NET_ADMIN CAP_NET_BIND_SERVICE
+AmbientCapabilities=CAP_NET_ADMIN CAP_NET_BIND_SERVICE
+NoNewPrivileges=true
+Environment=XRAY_LOCATION_ASSET=/usr/local/share/xray
 ExecStart=/usr/local/bin/xray run -config /etc/xray/config.json
-Restart=always
-RestartSec=3
-LimitNOFILE=65535
+Restart=on-failure
+RestartPreventExitStatus=23
+LimitNPROC=10000
+LimitNOFILE=1000000
 
 [Install]
 WantedBy=multi-user.target
 EOF
 
     systemctl daemon-reload
-    systemctl enable --now xray
+    systemctl enable --now xray 2>/dev/null || true
 }
 
-#########################
-# TLS Certs (acme.sh)
-#########################
-install_acme() {
+install_acme_and_ssl() {
     info "Memasang acme.sh..."
-    if [[ ! -f "$HOME/.acme.sh/acme.sh" ]]; then
-        curl -fsSL https://get.acme.sh | sh -s email=admin@localhost
+    if [[ ! -f /root/.acme.sh/acme.sh ]]; then
+        curl -s https://get.acme.sh | sh -s email="admin@$(hostname -f 2>/dev/null || echo localhost)" >/dev/null 2>&1 || true
     fi
-}
-
-issue_cert() {
-    if [[ -z "$DOMAIN" ]]; then
-        err "Domain kosong! Set domain terlebih dahulu."
-        return 1
-    fi
-
-    info "Menghentikan sementara Xray untuk validasi standalone port 80..."
-    systemctl stop xray || true
-
-    "$HOME/.acme.sh/acme.sh" --set-default-ca --server letsencrypt
-    "$HOME/.acme.sh/acme.sh" --issue -d "$DOMAIN" --standalone -k ec-256 --force
-    "$HOME/.acme.sh/acme.sh" --install-cert -d "$DOMAIN" \
-        --key-file "$CERT_KEY" \
-        --fullchain-file "$CERT_CRT" \
-        --ecc \
-        --reloadcmd "systemctl restart xray"
-
-    echo "$DOMAIN" > "$DOMAIN_FILE"
-    systemctl start xray
-    info "Sertifikat TLS untuk $DOMAIN berhasil dipasang dan terhubung ke Xray!"
-}
-
-#########################
-# Account Management
-#########################
-create_ssh_user() {
-    local username="$1"
-    local days="${2:-30}"
-    local passwd
-    passwd=$(openssl rand -base64 9 | tr -dc 'a-zA-Z0-9')
-    local exp_date
-    exp_date=$(date -d "+${days} days" +%F)
-
-    if id "$username" >/dev/null 2>&1; then
-        err "User $username sudah ada!"
-        return 1
-    fi
-
-    useradd -M -N -s /bin/false -e "$exp_date" "$username"
-    echo "$username:$passwd" | chpasswd
-
-    local host="${DOMAIN:-$(curl -fsSL ifconfig.me)}"
-    echo ""
-    echo "========================================"
-    echo " SSH & SSH-WS ACCOUNT CREATED"
-    echo "========================================"
-    echo " Host/Domain : $host"
-    echo " Username    : $username"
-    echo " Password    : $passwd"
-    echo " Expired     : $exp_date ($days hari)"
-    echo " Port SSH    : $SSH_PORT"
-    echo " Port WS TLS : $PORT_TLS (Path: /ssh)"
-    echo " Port WS HTTP: $PORT_HTTP (Path: /ssh)"
-    echo " UDPGW Port  : ${BADVPN_PORTS[*]}"
-    echo "========================================"
-}
-
-create_xray_account() {
-    local proto="$1" # vless | vmess | trojan
-    local remark="$2"
-    local days="${3:-30}"
-    local uuid
-    uuid=$(uuidgen)
-    local exp_date
-    exp_date=$(date -d "+${days} days" +%F)
-    local host="${DOMAIN:-$(curl -fsSL ifconfig.me)}"
-    local email="${remark}_${exp_date}"
-
-    cp /etc/xray/config.json /etc/xray/config.json.bak
-
-    case "$proto" in
-        vless)
-            jq --arg id "$uuid" --arg email "$email" \
-                '(.inbounds[] | select(.tag=="vless-ws") | .settings.clients) += [{"id": $id, "email": $email}]' \
-                /etc/xray/config.json > /etc/xray/config.json.tmp && mv /etc/xray/config.json.tmp /etc/xray/config.json
-            systemctl restart xray
-            local link="vless://${uuid}@${host}:${PORT_TLS}?encryption=none&security=tls&sni=${host}&type=ws&path=%2Fvless#${email}"
-            ;;
-        vmess)
-            jq --arg id "$uuid" --arg email "$email" \
-                '(.inbounds[] | select(.tag=="vmess-ws") | .settings.clients) += [{"id": $id, "alterId": 0, "email": $email}]' \
-                /etc/xray/config.json > /etc/xray/config.json.tmp && mv /etc/xray/config.json.tmp /etc/xray/config.json
-            systemctl restart xray
-            local vmess_json
-            vmess_json=$(printf '{"v":"2","ps":"%s","add":"%s","port":"%s","id":"%s","aid":"0","net":"ws","type":"none","host":"%s","path":"/vmess","tls":"tls","sni":"%s"}' \
-                "$email" "$host" "$PORT_TLS" "$uuid" "$host" "$host" | base64 -w 0)
-            local link="vmess://${vmess_json}"
-            ;;
-        trojan)
-            jq --arg pass "$uuid" --arg email "$email" \
-                '(.inbounds[] | select(.tag=="trojan-ws") | .settings.clients) += [{"password": $pass, "email": $email}]' \
-                /etc/xray/config.json > /etc/xray/config.json.tmp && mv /etc/xray/config.json.tmp /etc/xray/config.json
-            systemctl restart xray
-            local link="trojan://${uuid}@${host}:${PORT_TLS}?security=tls&sni=${host}&type=ws&path=%2Ftrojan#${email}"
-            ;;
-        *)
-            err "Protokol tidak valid."
-            return 1
-            ;;
-    esac
-
-    echo ""
-    echo "========================================"
-    echo " XRAY ${proto^^} ACCOUNT CREATED"
-    echo "========================================"
-    echo " Remark   : $remark"
-    echo " Domain   : $host"
-    echo " Port TLS : $PORT_TLS"
-    echo " UUID/Pass: $uuid"
-    echo " Path WS  : /${proto}"
-    echo " Expired  : $exp_date ($days hari)"
-    echo "----------------------------------------"
-    echo " Link Import:"
-    echo " $link"
-    echo "========================================"
-}
-
-#########################
-# Utilities & Maintenance
-#########################
-check_services() {
-    echo "=== Status Layanan ==="
-    for svc in ssh xray; do
-        printf "%-18s : %s\n" "$svc" "$(systemctl is-active "$svc" 2>/dev/null || echo inactive)"
-    done
-    for port in "${BADVPN_PORTS[@]}"; do
-        printf "%-18s : %s\n" "badvpn@$port" "$(systemctl is-active "badvpn@$port" 2>/dev/null || echo inactive)"
-    done
-}
-
-restart_all() {
-    info "Merestart seluruh layanan..."
-    systemctl restart ssh xray
-    for port in "${BADVPN_PORTS[@]}"; do
-        systemctl restart "badvpn@$port"
-    done
-    info "Semua layanan telah direstart."
-}
-
-speedtest_vps() {
-    info "Menjalankan speedtest..."
-    curl -fsSL https://raw.githubusercontent.com/sivel/speedtest-cli/master/speedtest.py | python3 - --simple || warn "Speedtest gagal."
-}
-
-backup_all() {
-    local out="/root/vpn_backup_$(date +%F_%H%M%S).tar.gz"
-    tar czf "$out" /etc/xray /etc/ssh /etc/ssl/certs/xray.crt /etc/ssl/private/xray.key /etc/passwd /etc/shadow --warning=no-file-changed 2>/dev/null || true
-    info "Backup tersimpan di: $out"
-}
-
-restore_backup() {
-    local file="$1"
-    if [[ -f "$file" ]]; then
-        tar xzf "$file" -C /
-        restart_all
-        info "Restore berhasil."
-    else
-        err "File backup tidak ditemukan."
-    fi
-}
-
-auto_reboot_setup() {
-    info "Mengatur auto-reboot harian pukul 04:00..."
-    (crontab -l 2>/dev/null | grep -v '/sbin/reboot'; echo "0 4 * * * /sbin/reboot") | crontab -
-    info "Auto-reboot aktif."
 }
 
 change_domain() {
-    read -rp "Masukkan Domain (pastikan A record mengarah ke IP VPS ini): " d
-    if [[ -n "$d" ]]; then
-        DOMAIN="$d"
-        issue_cert || warn "Gagal menerbitkan sertifikat. Cek DNS dan pastikan port 80 terbuka."
+    read -rp "Masukkan Domain baru (pastikan DNS A sudah mengarah ke IP VPS): " domain
+    [[ -z "$domain" ]] && { warn "Domain tidak boleh kosong."; return; }
+
+    systemctl stop xray 2>/dev/null || true
+    install_acme_and_ssl
+    mkdir -p "$XRAY_DIR" /etc/ssl/private
+
+    /root/.acme.sh/acme.sh --set-default-ca --server letsencrypt
+    if /root/.acme.sh/acme.sh --issue -d "$domain" --standalone --keylength ec-256 --force; then
+        /root/.acme.sh/acme.sh --install-cert -d "$domain" --ecc \
+            --fullchain-file "$CERT_FILE" \
+            --key-file "$KEY_FILE" \
+            --reloadcmd "systemctl restart xray 2>/dev/null || true"
+        echo "$domain" > "$DOMAIN_FILE"
+        info "SSL berhasil diterbitkan untuk domain: ${domain}"
+    else
+        warn "Penerbitan SSL gagal! Periksa pointing DNS atau port 80."
     fi
+    systemctl start xray 2>/dev/null || true
 }
 
-monitor_vps() {
-    echo "=== Penggunaan Memori & Swap ==="
-    free -h
-    echo -e "\n=== Top 10 Proses (RAM) ==="
-    ps aux --sort=-%mem | head -n 11
-    echo -e "\n=== Penggunaan Disk ==="
-    df -h /
+setup_cron_jobs() {
+    info "Mengatur auto-reboot harian (04:00) dan pembersih akun expired (00:05)..."
+    cat >/usr/local/bin/vpn-cleaner <<'EOF'
+#!/usr/bin/env bash
+TODAY=$(date +%Y-%m-%d)
+EXP_DB="/etc/xray/accounts.db"
+XRAY_CONF="/etc/xray/config.json"
+CHANGED=0
+
+[[ -f "$EXP_DB" ]] || exit 0
+TMP_DB=$(mktemp)
+
+while IFS='|' read -r proto user exp_date; do
+    [[ -z "$proto" ]] && continue
+    if [[ "$exp_date" < "$TODAY" ]]; then
+        if [[ "$proto" == "ssh" ]]; then
+            userdel -f "$user" 2>/dev/null || true
+        else
+            for tag in "${proto}-ws-tls" "${proto}-ws-ntls" "${proto}-grpc"; do
+                jq --arg tag "$tag" --arg email "$user" \
+                   '(.inbounds[] | select(.tag == $tag) | .settings.clients) |= map(select(.email != $email))' \
+                   "$XRAY_CONF" > "${XRAY_CONF}.tmp" && mv "${XRAY_CONF}.tmp" "$XRAY_CONF"
+            done
+            CHANGED=1
+        fi
+    else
+        echo "${proto}|${user}|${exp_date}" >> "$TMP_DB"
+    fi
+done < "$EXP_DB"
+
+mv "$TMP_DB" "$EXP_DB"
+if [[ "$CHANGED" -eq 1 ]]; then
+    systemctl restart xray 2>/dev/null || true
+fi
+EOF
+    chmod +x /usr/local/bin/vpn-cleaner
+
+    cat >/etc/cron.d/vpn-maintenance <<'EOF'
+SHELL=/bin/bash
+PATH=/usr/local/sbin:/usr/local/bin:/sbin:/bin:/usr/sbin:/usr/bin
+5 0 * * * root /usr/local/bin/vpn-cleaner >/dev/null 2>&1
+0 4 * * * root /sbin/reboot
+EOF
+    systemctl restart cron 2>/dev/null || service cron restart 2>/dev/null || true
 }
 
-#########################
-# Installer Main
-#########################
 setup_autostart_menu() {
-    info "Mengatur auto-menu saat login SSH..."
+    info "Mengatur perintah 'menu' dan auto-menu saat login SSH..."
     cp -f "$0" /usr/local/bin/vpn-menu 2>/dev/null || true
     chmod +x /usr/local/bin/vpn-menu 2>/dev/null || true
     ln -sf /usr/local/bin/vpn-menu /usr/local/bin/menu
-    if ! grep -q "vpn-menu" /root/.bashrc; then
+
+    if ! grep -q "vpn-menu" /root/.bashrc 2>/dev/null; then
         cat >>/root/.bashrc <<'EOF'
 
 # Auto-start VPN Menu pada sesi SSH interaktif
@@ -525,65 +509,303 @@ EOF
     fi
 }
 
-main_install() {
-    check_root
-    detect_os
-    setup_swap_and_sysctl
-    prep_system
-    install_openssh
-    install_badvpn
-    install_xray
-    install_acme
-    auto_reboot_setup
-    setup_autostart_menu
-    info "Instalasi dasar selesai! Silakan pilih menu 9 (Change Domain) untuk memasang SSL TLS."
+create_ssh_user() {
+    read -rp "Username SSH: " username
+    [[ -z "$username" ]] && { warn "Username kosong."; return; }
+    if id "$username" &>/dev/null; then
+        warn "Username '$username' sudah ada!"
+        return
+    fi
+    read -rp "Password SSH: " password
+    read -rp "Masa aktif (hari): " days
+    days=${days:-30}
+
+    local exp_date domain
+    exp_date=$(date -d "+${days} days" +%Y-%m-%d)
+    domain=$(get_domain)
+
+    useradd -M -N -s /bin/false -e "$exp_date" "$username"
+    echo "${username}:${password}" | chpasswd
+    mkdir -p "$XRAY_DIR"
+    echo "ssh|${username}|${exp_date}" >> "$EXP_DB"
+
+    echo -e "\n=========================================="
+    echo -e "          SSH & SSH-WS ACCOUNT"
+    echo -e "=========================================="
+    echo -e "Host / Domain : ${domain}"
+    echo -e "Username      : ${username}"
+    echo -e "Password      : ${password}"
+    echo -e "SSH Plain     : 22"
+    echo -e "SSH WS TLS    : 443 (Path: /ssh)"
+    echo -e "SSH WS HTTP   : 80  (Path: /ssh)"
+    echo -e "BadVPN UDPGW  : 7100, 7200, 7300"
+    echo -e "Expired       : ${exp_date} (${days} hari)"
+    echo -e "=========================================="
 }
 
-#########################
-# CLI Menu
-#########################
+add_xray_client() {
+    local proto=$1
+    read -rp "Nama/Remark ${proto^^}: " remark
+    [[ -z "$remark" ]] && { warn "Remark tidak boleh kosong."; return; }
+    if grep -q "^${proto}|${remark}|" "$EXP_DB" 2>/dev/null; then
+        warn "Akun ${proto^^} dengan remark '${remark}' sudah ada!"
+        return
+    fi
+    read -rp "Masa aktif (hari): " days
+    days=${days:-30}
+
+    local uuid exp_date domain
+    uuid=$(uuidgen)
+    exp_date=$(date -d "+${days} days" +%Y-%m-%d)
+    domain=$(get_domain)
+
+    if [[ "$proto" == "vless" ]]; then
+        for tag in vless-ws-tls vless-ws-ntls vless-grpc; do
+            jq --arg tag "$tag" --arg id "$uuid" --arg email "$remark" \
+               '(.inbounds[] | select(.tag == $tag) | .settings.clients) += [{"id": $id, "email": $email}]' \
+               "$XRAY_CONF" > "${XRAY_CONF}.tmp" && mv "${XRAY_CONF}.tmp" "$XRAY_CONF"
+        done
+    elif [[ "$proto" == "vmess" ]]; then
+        for tag in vmess-ws-tls vmess-ws-ntls vmess-grpc; do
+            jq --arg tag "$tag" --arg id "$uuid" --arg email "$remark" \
+               '(.inbounds[] | select(.tag == $tag) | .settings.clients) += [{"id": $id, "alterId": 0, "email": $email}]' \
+               "$XRAY_CONF" > "${XRAY_CONF}.tmp" && mv "${XRAY_CONF}.tmp" "$XRAY_CONF"
+        done
+    elif [[ "$proto" == "trojan" ]]; then
+        for tag in trojan-ws-tls trojan-ws-ntls trojan-grpc; do
+            jq --arg tag "$tag" --arg pass "$uuid" --arg email "$remark" \
+               '(.inbounds[] | select(.tag == $tag) | .settings.clients) += [{"password": $pass, "email": $email}]' \
+               "$XRAY_CONF" > "${XRAY_CONF}.tmp" && mv "${XRAY_CONF}.tmp" "$XRAY_CONF"
+        done
+    fi
+
+    echo "${proto}|${remark}|${exp_date}" >> "$EXP_DB"
+    systemctl restart xray 2>/dev/null || true
+
+    echo -e "\n=========================================="
+    echo -e "        XRAY ${proto^^} ACCOUNT CREATED"
+    echo -e "=========================================="
+    echo -e "Remark       : ${remark}"
+    echo -e "Domain       : ${domain}"
+    echo -e "UUID / Pass  : ${uuid}"
+    echo -e "Port TLS     : 443 (WS & gRPC)"
+    echo -e "Port Non-TLS : 80  (WS HTTP)"
+    echo -e "Path WS      : /${proto}"
+    echo -e "Service gRPC : ${proto}-grpc"
+    echo -e "Expired      : ${exp_date} (${days} hari)"
+    echo -e "------------------------------------------"
+
+    if [[ "$proto" == "vless" ]]; then
+        echo -e "1) VLESS WS TLS (443):"
+        echo -e "vless://${uuid}@${domain}:443?encryption=none&security=tls&sni=${domain}&type=ws&host=${domain}&path=%2Fvless#${remark}_WS_TLS"
+        echo -e "\n2) VLESS WS Non-TLS (80):"
+        echo -e "vless://${uuid}@${domain}:80?encryption=none&security=none&type=ws&host=${domain}&path=%2Fvless#${remark}_WS_HTTP"
+        echo -e "\n3) VLESS gRPC TLS (443):"
+        echo -e "vless://${uuid}@${domain}:443?encryption=none&security=tls&sni=${domain}&type=grpc&serviceName=vless-grpc&mode=gun#${remark}_gRPC"
+    elif [[ "$proto" == "vmess" ]]; then
+        local json_tls json_ntls json_grpc b64_tls b64_ntls b64_grpc
+        json_tls=$(jq -nc --arg ps "${remark}_WS_TLS" --arg add "$domain" --arg id "$uuid" \
+            '{v:"2",ps:$ps,add:$add,port:"443",id:$id,aid:"0",net:"ws",type:"none",host:$add,path:"/vmess",tls:"tls",sni:$add}')
+        json_ntls=$(jq -nc --arg ps "${remark}_WS_HTTP" --arg add "$domain" --arg id "$uuid" \
+            '{v:"2",ps:$ps,add:$add,port:"80",id:$id,aid:"0",net:"ws",type:"none",host:$add,path:"/vmess",tls:"none"}')
+        json_grpc=$(jq -nc --arg ps "${remark}_gRPC" --arg add "$domain" --arg id "$uuid" \
+            '{v:"2",ps:$ps,add:$add,port:"443",id:$id,aid:"0",net:"grpc",type:"gun",host:$add,path:"vmess-grpc",tls:"tls",sni:$add}')
+        b64_tls=$(echo -n "$json_tls" | base64 -w 0)
+        b64_ntls=$(echo -n "$json_ntls" | base64 -w 0)
+        b64_grpc=$(echo -n "$json_grpc" | base64 -w 0)
+        echo -e "1) VMess WS TLS (443):\nvmess://${b64_tls}"
+        echo -e "\n2) VMess WS Non-TLS (80):\nvmess://${b64_ntls}"
+        echo -e "\n3) VMess gRPC TLS (443):\nvmess://${b64_grpc}"
+    elif [[ "$proto" == "trojan" ]]; then
+        echo -e "1) Trojan WS TLS (443):"
+        echo -e "trojan://${uuid}@${domain}:443?security=tls&sni=${domain}&type=ws&host=${domain}&path=%2Ftrojan#${remark}_WS_TLS"
+        echo -e "\n2) Trojan WS Non-TLS (80):"
+        echo -e "trojan://${uuid}@${domain}:80?security=none&type=ws&host=${domain}&path=%2Ftrojan#${remark}_WS_HTTP"
+        echo -e "\n3) Trojan gRPC TLS (443):"
+        echo -e "trojan://${uuid}@${domain}:443?security=tls&sni=${domain}&type=grpc&serviceName=trojan-grpc&mode=gun#${remark}_gRPC"
+    fi
+    echo -e "=========================================="
+}
+
+list_and_manage_accounts() {
+    echo -e "\n=========================================="
+    echo -e "           DAFTAR AKUN TERDAFTAR"
+    echo -e "=========================================="
+    if [[ ! -s "$EXP_DB" ]]; then
+        echo "Belum ada akun yang tercatat."
+        return
+    fi
+
+    printf "%-4s | %-8s | %-18s | %-12s\n" "No" "Tipe" "Username/Remark" "Expired"
+    echo "------------------------------------------"
+    local idx=1
+    while IFS='|' read -r proto user exp_date; do
+        [[ -z "$proto" ]] && continue
+        printf "%-4s | %-8s | %-18s | %-12s\n" "$idx" "${proto^^}" "$user" "$exp_date"
+        ((idx++))
+    done < "$EXP_DB"
+    echo "=========================================="
+    echo "1) Perpanjang (Renew) Akun"
+    echo "2) Hapus Akun"
+    echo "0) Kembali"
+    read -rp "Pilih aksi [0-2]: " act
+
+    case "$act" in
+        1)
+            read -rp "Masukkan Username/Remark yang diperpanjang: " target
+            read -rp "Tambah masa aktif (hari): " add_days
+            [[ -z "$target" || -z "$add_days" ]] && return
+            local line proto curr_exp new_exp
+            line=$(grep -F "|${target}|" "$EXP_DB" | head -n 1 || true)
+            [[ -z "$line" ]] && { warn "Akun tidak ditemukan."; return; }
+            proto=$(echo "$line" | cut -d'|' -f1)
+            curr_exp=$(echo "$line" | cut -d'|' -f3)
+            new_exp=$(date -d "${curr_exp} +${add_days} days" +%Y-%m-%d 2>/dev/null || date -d "+${add_days} days" +%Y-%m-%d)
+            if [[ "$proto" == "ssh" ]]; then
+                chage -E "$new_exp" "$target" 2>/dev/null || true
+            fi
+            sed -i "s/^${proto}|${target}|.*/${proto}|${target}|${new_exp}/" "$EXP_DB"
+            info "Akun ${target} (${proto^^}) diperpanjang hingga ${new_exp}."
+            ;;
+        2)
+            read -rp "Masukkan Username/Remark yang dihapus: " target
+            [[ -z "$target" ]] && return
+            local line proto
+            line=$(grep -F "|${target}|" "$EXP_DB" | head -n 1 || true)
+            [[ -z "$line" ]] && { warn "Akun tidak ditemukan."; return; }
+            proto=$(echo "$line" | cut -d'|' -f1)
+            if [[ "$proto" == "ssh" ]]; then
+                userdel -f "$target" 2>/dev/null || true
+            else
+                for tag in "${proto}-ws-tls" "${proto}-ws-ntls" "${proto}-grpc"; do
+                    jq --arg tag "$tag" --arg email "$target" \
+                       '(.inbounds[] | select(.tag == $tag) | .settings.clients) |= map(select(.email != $email))' \
+                       "$XRAY_CONF" > "${XRAY_CONF}.tmp" && mv "${XRAY_CONF}.tmp" "$XRAY_CONF"
+                done
+                systemctl restart xray 2>/dev/null || true
+            fi
+            grep -vF "|${target}|" "$EXP_DB" > "${EXP_DB}.tmp" && mv "${EXP_DB}.tmp" "$EXP_DB"
+            info "Akun ${target} (${proto^^}) berhasil dihapus."
+            ;;
+    esac
+}
+
+check_services() {
+    echo -e "\n=== STATUS LAYANAN ==="
+    for svc in ssh xray badvpn-udpgw@7100 badvpn-udpgw@7200 badvpn-udpgw@7300; do
+        if systemctl is-active --quiet "$svc" 2>/dev/null; then
+            echo -e "${svc} : ${GREEN}ACTIVE${NC}"
+        else
+            echo -e "${svc} : ${RED}INACTIVE${NC}"
+        fi
+    done
+}
+
+restart_services() {
+    info "Merestart seluruh layanan tunneling..."
+    systemctl restart ssh 2>/dev/null || systemctl restart sshd 2>/dev/null || true
+    systemctl restart xray 2>/dev/null || true
+    for port in 7100 7200 7300; do
+        systemctl restart "badvpn-udpgw@${port}" 2>/dev/null || true
+    done
+    info "Semua layanan telah direstart."
+}
+
+monitor_vps() {
+    echo -e "\n=== MONITOR RESOURCE VPS ==="
+    free -h
+    echo ""
+    df -h /
+    echo -e "\nUptime: $(uptime -p)"
+}
+
+backup_data() {
+    local bkp_file="/root/vpn-backup-$(date +%Y%m%d-%H%M%S).tar.gz"
+    tar -czf "$bkp_file" /etc/xray /etc/ssl/certs/xray.crt /etc/ssl/private/xray.key /etc/passwd /etc/shadow /etc/group 2>/dev/null || true
+    info "Backup tersimpan di: ${bkp_file}"
+}
+
+restore_data() {
+    read -rp "Masukkan path lengkap file backup (.tar.gz): " bkp_file
+    if [[ -f "$bkp_file" ]]; then
+        tar -xzf "$bkp_file" -C /
+        restart_services
+        info "Restore berhasil."
+    else
+        warn "File backup tidak ditemukan."
+    fi
+}
+
+speedtest_vps() {
+    info "Menjalankan pengujian kecepatan jaringan VPS..."
+    curl -s https://raw.githubusercontent.com/sivel/speedtest-cli/master/speedtest.py | python3 - --simple || warn "Speedtest gagal."
+}
+
+main_install() {
+    check_root
+    info "Terdeteksi: $(grep PRETTY_NAME /etc/os-release | cut -d'"' -f2)"
+    setup_swap_and_sysctl
+    install_dependencies
+    setup_openssh
+    install_badvpn
+    install_xray
+    install_acme_and_ssl
+    setup_cron_jobs
+    setup_autostart_menu
+    info "Instalasi dasar selesai! Silakan pilih menu 10 (Set / Ganti Domain) untuk memasang SSL TLS."
+}
+
 menu() {
     check_root
     while true; do
         clear
-        echo "=========================================="
-        echo "      VPN AUTO INSTALLER - MENU CLI       "
-        echo " Domain Aktif: ${DOMAIN:-Belum diset}"
-        echo "=========================================="
+        local active_dom="Belum diset"
+        [[ -f "$DOMAIN_FILE" ]] && active_dom=$(cat "$DOMAIN_FILE")
+        echo -e "${CYAN}==================================================${NC}"
+        echo -e "           VPN AUTO INSTALLER - MENU CLI          "
+        echo -e " Domain Aktif : ${GREEN}${active_dom}${NC}"
+        echo -e " Transport    : WS TLS (443) | WS HTTP (80) | gRPC"
+        echo -e "${CYAN}==================================================${NC}"
         echo " 1. Install Base (Wajib pertama kali)"
         echo " 2. Cek Status Layanan"
         echo " 3. Restart Semua Layanan"
-        echo " 4. Buat Akun SSH & SSH-WS"
-        echo " 5. Buat Akun VLESS WS TLS"
-        echo " 6. Buat Akun VMess WS TLS"
-        echo " 7. Buat Akun Trojan WS TLS"
-        echo " 8. Monitor RAM, Swap & Disk VPS"
-        echo " 9. Set / Ganti Domain (Terbitkan SSL)"
-        echo "10. Backup Konfigurasi & Akun"
-        echo "11. Restore Backup"
-        echo "12. Speedtest VPS"
+        echo " 4. Buat Akun SSH & SSH-WS (TLS/HTTP)"
+        echo " 5. Buat Akun VLESS (WS TLS, WS HTTP, gRPC)"
+        echo " 6. Buat Akun VMess (WS TLS, WS HTTP, gRPC)"
+        echo " 7. Buat Akun Trojan (WS TLS, WS HTTP, gRPC)"
+        echo " 8. Daftar / Perpanjang / Hapus Akun Aktif"
+        echo " 9. Monitor RAM, Swap & Disk VPS"
+        echo "10. Set / Ganti Domain (Terbitkan SSL)"
+        echo "11. Backup Konfigurasi & Akun"
+        echo "12. Restore Backup"
+        echo "13. Speedtest VPS"
         echo " 0. Keluar"
-        echo "=========================================="
-        read -rp "Pilih menu [0-12]: " opt
+        echo -e "${CYAN}==================================================${NC}"
+        read -rp "Pilih menu [0-13]: " opt
         case "$opt" in
-            1) main_install; read -rp "Tekan Enter..." ;;
-            2) check_services; read -rp "Tekan Enter..." ;;
-            3) restart_all; read -rp "Tekan Enter..." ;;
-            4) read -rp "Username SSH: " u; read -rp "Masa aktif (hari): " d; create_ssh_user "$u" "$d"; read -rp "Tekan Enter..." ;;
-            5) read -rp "Nama/Remark VLESS: " r; read -rp "Masa aktif (hari): " d; create_xray_account "vless" "$r" "$d"; read -rp "Tekan Enter..." ;;
-            6) read -rp "Nama/Remark VMess: " r; read -rp "Masa aktif (hari): " d; create_xray_account "vmess" "$r" "$d"; read -rp "Tekan Enter..." ;;
-            7) read -rp "Nama/Remark Trojan: " r; read -rp "Masa aktif (hari): " d; create_xray_account "trojan" "$r" "$d"; read -rp "Tekan Enter..." ;;
-            8) monitor_vps; read -rp "Tekan Enter..." ;;
-            9) change_domain; read -rp "Tekan Enter..." ;;
-            10) backup_all; read -rp "Tekan Enter..." ;;
-            11) read -rp "Path file backup (.tar.gz): " f; restore_backup "$f"; read -rp "Tekan Enter..." ;;
-            12) speedtest_vps; read -rp "Tekan Enter..." ;;
+            1) main_install ;;
+            2) check_services ;;
+            3) restart_services ;;
+            4) create_ssh_user ;;
+            5) add_xray_client "vless" ;;
+            6) add_xray_client "vmess" ;;
+            7) add_xray_client "trojan" ;;
+            8) list_and_manage_accounts ;;
+            9) monitor_vps ;;
+            10) change_domain ;;
+            11) backup_data ;;
+            12) restore_data ;;
+            13) speedtest_vps ;;
             0) exit 0 ;;
-            *) warn "Pilihan tidak valid"; sleep 1 ;;
+            *) warn "Pilihan tidak valid." ;;
         esac
+        echo ""
+        read -rp "Tekan Enter..." _
     done
 }
 
-if [[ "${BASH_SOURCE[0]}" == "${0}" ]]; then
+if [[ "${1:-}" == "--install" ]]; then
+    main_install
+else
     menu
 fi
