@@ -66,8 +66,12 @@ setup_swap_and_sysctl() {
         fallocate -l 2G /swapfile || dd if=/dev/zero of=/swapfile bs=1M count=2048
         chmod 600 /swapfile
         mkswap /swapfile
-        swapon /swapfile
-        grep -q '/swapfile' /etc/fstab || echo '/swapfile none swap sw 0 0' >> /etc/fstab
+        if swapon /swapfile 2>/dev/null; then
+            grep -q '/swapfile' /etc/fstab || echo '/swapfile none swap sw 0 0' >> /etc/fstab
+        else
+            warn "Swap tidak didukung di kontainer ini, melewati..."
+            rm -f /swapfile
+        fi
     else
         info "Swap sudah aktif."
     fi
