@@ -360,7 +360,7 @@ create_ssh_user() {
         return 1
     fi
 
-    useradd -M -s /bin/false -e "$exp_date" "$username"
+    useradd -M -N -s /bin/false -e "$exp_date" "$username"
     echo "$username:$passwd" | chpasswd
 
     local host="${DOMAIN:-$(curl -fsSL ifconfig.me)}"
