@@ -509,6 +509,21 @@ monitor_vps() {
 #########################
 # Installer Main
 #########################
+setup_autostart_menu() {
+    info "Mengatur auto-menu saat login SSH..."
+    cp -f "$0" /usr/local/bin/vpn-menu 2>/dev/null || true
+    chmod +x /usr/local/bin/vpn-menu 2>/dev/null || true
+    if ! grep -q "vpn-menu" /root/.bashrc; then
+        cat >>/root/.bashrc <<'EOF'
+
+# Auto-start VPN Menu pada sesi SSH interaktif
+if [[ $- == *i* ]] && [[ -x /usr/local/bin/vpn-menu ]]; then
+    /usr/local/bin/vpn-menu
+fi
+EOF
+    fi
+}
+
 main_install() {
     check_root
     detect_os
@@ -519,6 +534,7 @@ main_install() {
     install_xray
     install_acme
     auto_reboot_setup
+    setup_autostart_menu
     info "Instalasi dasar selesai! Silakan pilih menu 9 (Change Domain) untuk memasang SSL TLS."
 }
 
