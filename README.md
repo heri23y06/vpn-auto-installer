@@ -1,14 +1,17 @@
 # VPN Auto Installer Script
 
-Script auto-installer layanan tunneling yang ringan dan dioptimalkan khusus untuk VPS berkapasitas **1 GB RAM / 1 CPU** (dilengkapi auto-swap 2GB & TCP BBR).
+Script auto-installer layanan tunneling serba-guna yang ringan dan dioptimalkan khusus untuk VPS berkapasitas **1 GB RAM / 1 CPU** (dilengkapi auto-swap 2GB & TCP BBR).
 
 ## ✨ Fitur Aktif
-- **SSH Plain & SSH WebSocket** (TLS port 443 & HTTP port 80, path `/ssh`)
+- **SSH Plain & SSH WebSocket** (TLS port 443 & Non-TLS port 80, path `/ssh`)
 - **SSH UDP / BadVPN UDPGW** (Multi-port `7100`, `7200`, `7300` dengan auto-restart)
-- **VLESS, VMESS, & TROJAN WS TLS** (All-in-one via Xray-core, path `/vless`, `/vmess`, `/trojan`)
+- **VLESS, VMESS, & TROJAN Multi-Transport** (All-in-one dalam 1 proses Xray-core):
+  - **WebSocket TLS** (Port `443`, path `/vless`, `/vmess`, `/trojan`)
+  - **WebSocket Non-TLS / HTTP** (Port `80`, path `/vless`, `/vmess`, `/trojan`)
+  - **gRPC TLS** (Port `443`, serviceName `vless-grpc`, `vmess-grpc`, `trojan-grpc`)
+- **Manajemen Akun Lengkap** (Lihat daftar akun aktif, Perpanjang/Renew, Hapus manual, & Auto-hapus akun expired harian)
 - **Auto SSL Let's Encrypt** (`acme.sh` standalone terintegrasi langsung ke Xray)
-- **CLI Menu Interaktif** (Otomatis muncul saat login SSH & dapat dipanggil lewat perintah `menu`)
-- **Cek & Restart Service**, **Monitor RAM/Swap/Disk**, **Speedtest**, **Backup & Restore**, serta **Auto-Reboot harian** (04:00)
+- **CLI Menu Interaktif** (Otomatis muncul saat login SSH & dapat dipanggil kapan saja lewat perintah `menu`)
 
 ## 🖥️ OS Support
 - Debian 10+
