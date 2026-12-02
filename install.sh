@@ -513,6 +513,7 @@ setup_autostart_menu() {
     info "Mengatur auto-menu saat login SSH..."
     cp -f "$0" /usr/local/bin/vpn-menu 2>/dev/null || true
     chmod +x /usr/local/bin/vpn-menu 2>/dev/null || true
+    ln -sf /usr/local/bin/vpn-menu /usr/local/bin/menu
     if ! grep -q "vpn-menu" /root/.bashrc; then
         cat >>/root/.bashrc <<'EOF'
 
