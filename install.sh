@@ -144,61 +144,53 @@ generate_xray_config() {
   },
   "inbounds": [
     {
-      "tag": "tls-entry",
+      "tag": "tls-dispatcher",
       "port": 443,
-      "protocol": "dokodemo-door",
-      "settings": {
-        "address": "127.0.0.1",
-        "port": 10000,
-        "network": "tcp"
-      },
-      "sniffing": {
-        "enabled": true,
-        "destOverride": ["http", "tls"]
-      }
-    },
-    {
-      "tag": "http-entry",
-      "port": 80,
-      "protocol": "dokodemo-door",
-      "settings": {
-        "address": "127.0.0.1",
-        "port": 20000,
-        "network": "tcp"
-      },
-      "sniffing": {
-        "enabled": true,
-        "destOverride": ["http"]
-      }
-    },
-    {
-      "tag": "vless-ws-tls",
-      "listen": "127.0.0.1",
-      "port": 10000,
       "protocol": "vless",
       "settings": {
-        "clients": [
-          { "id": "${default_uuid}", "email": "default-vless" }
-        ],
+        "clients": [],
         "decryption": "none",
         "fallbacks": [
-          { "path": "/ssh", "dest": 22 },
+          { "path": "/vless", "dest": 10000 },
           { "path": "/vmess", "dest": 10001 },
           { "path": "/trojan", "dest": 10002 },
+          { "path": "/ssh", "dest": 22 },
           { "alpn": "h2", "dest": 10003 },
           { "dest": 22 }
         ]
       },
       "streamSettings": {
-        "network": "ws",
+        "network": "tcp",
         "security": "tls",
         "tlsSettings": {
           "alpn": ["h2", "http/1.1"],
           "certificates": [
-            { "certificateFile": "${CERT_FILE}", "keyFile": "${KEY_FILE}" }
+            {
+              "certificateFile": "/etc/ssl/certs/xray.crt",
+              "keyFile": "/etc/ssl/private/xray.key"
+            }
           ]
-        },
-        "wsSettings": { "path": "/vless" }
+        }
+      }
+    },
+    {
+      "tag": "http-dispatcher",
+      "port": 80,
+      "protocol": "vless",
+      "settings": {
+        "clients": [],
+        "decryption": "none",
+        "fallbacks": [
+          { "path": "/vless", "dest": 20000 },
+          { "path": "/vmess", "dest": 20001 },
+          { "path": "/trojan", "dest": 20002 },
+          { "path": "/ssh", "dest": 22 },
+          { "dest": 22 }
+        ]
+      },
+      "streamSettings": {
+        "network": "tcp",
+        "security": "none"
       }
     },
     {
