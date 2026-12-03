@@ -420,7 +420,7 @@ EOF
 install_acme_and_ssl() {
     info "Memasang acme.sh..."
     if [[ ! -f /root/.acme.sh/acme.sh ]]; then
-        curl -s https://get.acme.sh | sh -s email="admin@$(hostname -f 2>/dev/null || echo localhost)" >/dev/null 2>&1 || true
+        curl -s https://get.acme.sh | sh -s email="admin@arkhanet.biz.id"
     fi
 }
 
@@ -433,7 +433,8 @@ change_domain() {
     mkdir -p "$XRAY_DIR" /etc/ssl/private
 
     /root/.acme.sh/acme.sh --set-default-ca --server letsencrypt
-    if /root/.acme.sh/acme.sh --issue -d "$domain" --standalone --keylength ec-256 --force; then
+    /root/.acme.sh/acme.sh --register-account -m "admin@arkhanet.biz.id" --server letsencrypt
+    if /root/.acme.sh/acme.sh --issue -d "$domain" --standalone ...
         /root/.acme.sh/acme.sh --install-cert -d "$domain" --ecc \
             --fullchain-file "$CERT_FILE" \
             --key-file "$KEY_FILE" \
