@@ -87,19 +87,17 @@ install_gotop() {
     fi
 
     mkdir -p /root/.config/gotop
-    if [[ ! -f /root/.config/gotop/green.json ]]; then
-        cat >/root/.config/gotop/green.json <<'EOF'
+    cat >/root/.config/gotop/green.json <<'EOF'
 {
-  "Fg": "green",
-  "Bg": "black",
-  "BorderLabel": "brightgreen",
-  "BorderLine": "green",
-  "CPULines": ["brightgreen", "green"],
-  "MemLines": ["brightgreen", "green"],
-  "ProcCursor": "black,green"
+  "Fg": 2,
+  "Bg": 0,
+  "BorderLabel": 10,
+  "BorderLine": 2,
+  "CPULines": [10, 2],
+  "MemLines": [10, 2],
+  "ProcCursor": 10
 }
 EOF
-    fi
 }
 
 install_dependencies() {
@@ -748,7 +746,7 @@ monitor_vps() {
         clear
         echo -e "${GREEN}Membuka Monitor VPS (gotop)... Tekan 'q' atau 'Ctrl+C' untuk kembali ke menu.${NC}"
         sleep 1.2
-        gotop -c green || true
+        gotop -c green || gotop || true
     else
         echo -e "\n=== MONITOR RESOURCE VPS ==="
         free -h
