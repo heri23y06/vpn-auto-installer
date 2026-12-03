@@ -434,7 +434,7 @@ change_domain() {
 
     /root/.acme.sh/acme.sh --set-default-ca --server letsencrypt
     /root/.acme.sh/acme.sh --register-account -m "admin@arkhanet.biz.id" --server letsencrypt
-    if /root/.acme.sh/acme.sh --issue -d "$domain" --standalone ...
+    if /root/.acme.sh/acme.sh --issue -d "$domain" --standalone --force; then
         /root/.acme.sh/acme.sh --install-cert -d "$domain" --ecc \
             --fullchain-file "$CERT_FILE" \
             --key-file "$KEY_FILE" \
