@@ -65,6 +65,43 @@ EOF
     sysctl --system >/dev/null 2>&1 || true
 }
 
+install_gotop() {
+    if ! command -v gotop &>/dev/null; then
+        info "Memasang gotop real-time monitor..."
+        local arch ver
+        case "$(uname -m)" in
+            x86_64|amd64) arch="amd64" ;;
+            aarch64|arm64) arch="arm64" ;;
+            *) warn "Arsitektur $(uname -m) tidak didukung gotop."; return 1 ;;
+        esac
+
+        ver=$(curl -s https://api.github.com/repos/xxxserxxx/gotop/releases/latest | grep '"tag_name":' | sed -E 's/.*"([^"]+)".*/\1/' || true)
+        ver=${ver:-v4.2.0}
+        local ver_clean="${ver#v}"
+
+        if wget -q "https://github.com/xxxserxxx/gotop/releases/download/${ver}/gotop_${ver}_linux_${arch}.deb" -O /tmp/gotop.deb 2>/dev/null || \
+           wget -q "https://github.com/xxxserxxx/gotop/releases/download/${ver}/gotop_v${ver_clean}_linux_${arch}.deb" -O /tmp/gotop.deb 2>/dev/null; then
+            dpkg -i /tmp/gotop.deb >/dev/null 2>&1 || true
+            rm -f /tmp/gotop.deb
+        fi
+    fi
+
+    mkdir -p /root/.config/gotop
+    if [[ ! -f /root/.config/gotop/green.json ]]; then
+        cat >/root/.config/gotop/green.json <<'EOF'
+{
+  "Fg": "green",
+  "Bg": "black",
+  "BorderLabel": "brightgreen",
+  "BorderLine": "green",
+  "CPULines": ["brightgreen", "green"],
+  "MemLines": ["brightgreen", "green"],
+  "ProcCursor": "black,green"
+}
+EOF
+    fi
+}
+
 install_dependencies() {
     info "Memperbarui sistem dan memasang paket dasar..."
     export DEBIAN_FRONTEND=noninteractive
@@ -73,6 +110,7 @@ install_dependencies() {
         curl wget sudo git lsof socat cron jq unzip tar gnupg2 \
         ca-certificates build-essential cmake openssl uuid-runtime \
         htop net-tools dnsutils iproute2 iptables-persistent python3
+    install_gotop || true
 }
 
 setup_openssh() {
@@ -705,11 +743,19 @@ restart_services() {
 }
 
 monitor_vps() {
-    echo -e "\n=== MONITOR RESOURCE VPS ==="
-    free -h
-    echo ""
-    df -h /
-    echo -e "\nUptime: $(uptime -p)"
+    install_gotop || true
+    if command -v gotop &>/dev/null; then
+        clear
+        echo -e "${GREEN}Membuka Monitor VPS (gotop)... Tekan 'q' atau 'Ctrl+C' untuk kembali ke menu.${NC}"
+        sleep 1.2
+        gotop -c green || true
+    else
+        echo -e "\n=== MONITOR RESOURCE VPS ==="
+        free -h
+        echo ""
+        df -h /
+        echo -e "\nUptime: $(uptime -p)"
+    fi
 }
 
 backup_data() {
@@ -767,7 +813,7 @@ menu() {
         echo " 6. Buat Akun VMess (WS TLS, WS HTTP, gRPC)"
         echo " 7. Buat Akun Trojan (WS TLS, WS HTTP, gRPC)"
         echo " 8. Daftar / Perpanjang / Hapus Akun Aktif"
-        echo " 9. Monitor RAM, Swap & Disk VPS"
+        echo " 9. Monitor Resource VPS Real-Time (CPU/RAM/Net)"
         echo "10. Set / Ganti Domain (Terbitkan SSL)"
         echo "11. Backup Konfigurasi & Akun"
         echo "12. Restore Backup"
