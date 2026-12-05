@@ -38,7 +38,7 @@ get_domain() {
 }
 
 setup_swap_and_sysctl() {
-    info "Memeriksa Swap dan optimasi jaringan (TCP BBR)..."
+    info "Memeriksa Swap dan optimasi jaringan (TCP BBR & RAM 1GB)..."
     if [[ $(swapon --show | wc -l) -eq 0 ]]; then
         info "Membuat Swapfile 2GB untuk mencegah Out-Of-Memory..."
         fallocate -l 2G /swapfile 2>/dev/null || dd if=/dev/zero of=/swapfile bs=1M count=2048
@@ -63,6 +63,12 @@ net.core.rmem_max=16777216
 net.core.wmem_max=16777216
 EOF
     sysctl --system >/dev/null 2>&1 || true
+
+    # Batasi log systemd-journald maksimal 50MB & matikan daemon tidak terpakai
+    sed -i -E 's/^#?SystemMaxUse=.*/SystemMaxUse=50M/' /etc/systemd/journald.conf 2>/dev/null || true
+    journalctl --vacuum-size=50M >/dev/null 2>&1 || true
+    systemctl restart systemd-journald >/dev/null 2>&1 || true
+    systemctl disable --now fwupd multipathd ModemManager 2>/dev/null || true
 }
 
 install_gotop() {
@@ -159,14 +165,16 @@ EOF
 }
 
 generate_xray_config() {
-    mkdir -p "$XRAY_DIR" /var/log/xray /etc/ssl/private
-    touch "$EXP_DB"
+    mkdir -p "$XRAY_DIR" /var/log/xray /etc/ssl/certs /etc/ssl/private
+    touch "$EXP_DB" /var/log/xray/access.log /var/log/xray/error.log
+    chmod -R 777 /var/log/xray
 
     if [[ ! -f "$CERT_FILE" ]] || [[ ! -f "$KEY_FILE" ]]; then
         openssl req -x509 -nodes -days 3650 -newkey rsa:2048 \
             -keyout "$KEY_FILE" -out "$CERT_FILE" \
             -subj "/CN=localhost" >/dev/null 2>&1
     fi
+    chmod 644 "$CERT_FILE" "$KEY_FILE" 2>/dev/null || true
 
     local default_uuid
     default_uuid=$(uuidgen)
@@ -227,6 +235,23 @@ generate_xray_config() {
       "streamSettings": {
         "network": "tcp",
         "security": "none"
+      }
+    },
+    {
+      "tag": "vless-ws-tls",
+      "listen": "127.0.0.1",
+      "port": 10000,
+      "protocol": "vless",
+      "settings": {
+        "clients": [
+          { "id": "${default_uuid}", "email": "default-vless" }
+        ],
+        "decryption": "none"
+      },
+      "streamSettings": {
+        "network": "ws",
+        "security": "none",
+        "wsSettings": { "path": "/vless" }
       }
     },
     {
@@ -417,6 +442,10 @@ install_xray() {
     install -m 644 "${tmp_dir}/geosite.dat" /usr/local/share/xray/geosite.dat
     rm -rf "$tmp_dir"
 
+    mkdir -p /var/log/xray /etc/ssl/certs /etc/ssl/private
+    touch /var/log/xray/access.log /var/log/xray/error.log
+    chmod -R 777 /var/log/xray
+
     [[ -f "$XRAY_CONF" ]] || generate_xray_config
 
     cat >/etc/systemd/system/xray.service <<'EOF'
@@ -431,6 +460,7 @@ CapabilityBoundingSet=CAP_NET_ADMIN CAP_NET_BIND_SERVICE
 AmbientCapabilities=CAP_NET_ADMIN CAP_NET_BIND_SERVICE
 NoNewPrivileges=true
 Environment=XRAY_LOCATION_ASSET=/usr/local/share/xray
+Environment=GOMEMLIMIT=350MiB
 ExecStart=/usr/local/bin/xray run -config /etc/xray/config.json
 Restart=on-failure
 RestartPreventExitStatus=23
@@ -439,6 +469,12 @@ LimitNOFILE=1000000
 
 [Install]
 WantedBy=multi-user.target
+EOF
+
+    mkdir -p /etc/systemd/system/xray.service.d
+    cat >/etc/systemd/system/xray.service.d/memlimit.conf <<'EOF'
+[Service]
+Environment="GOMEMLIMIT=350MiB"
 EOF
 
     systemctl daemon-reload
@@ -453,26 +489,71 @@ install_acme_and_ssl() {
 }
 
 change_domain() {
-    read -rp "Masukkan Domain baru (pastikan DNS A sudah mengarah ke IP VPS): " domain
+    read -rp "Masukkan Domain baru (contoh: cf.arkhanet.biz.id): " domain
     [[ -z "$domain" ]] && { warn "Domain tidak boleh kosong."; return; }
 
-    systemctl stop xray 2>/dev/null || true
+    echo ""
+    echo "Pilih Metode Penerbitan SSL:"
+    echo "  1) HTTP Standalone (Single Domain - Tanpa API Cloudflare)"
+    echo "  2) Cloudflare DNS-01 (Support Wildcard *.${domain})"
+    read -rp "Pilih metode [1-2]: " ssl_mode
+    ssl_mode=${ssl_mode:-1}
+
     install_acme_and_ssl
-    mkdir -p "$XRAY_DIR" /etc/ssl/private
+    mkdir -p "$XRAY_DIR" /etc/ssl/certs /etc/ssl/private
 
     /root/.acme.sh/acme.sh --set-default-ca --server letsencrypt
-    /root/.acme.sh/acme.sh --register-account -m "admin@arkhanet.biz.id" --server letsencrypt
-    if /root/.acme.sh/acme.sh --issue -d "$domain" --standalone --force; then
-        /root/.acme.sh/acme.sh --install-cert -d "$domain" --ecc \
+    /root/.acme.sh/acme.sh --register-account -m "admin@${domain}" --server letsencrypt 2>/dev/null || true
+
+    local issue_ok=0
+    if [[ "$ssl_mode" == "2" ]]; then
+        echo ""
+        echo "--- Konfigurasi Cloudflare API ---"
+        echo "  1) Global API Key + Email Akun"
+        echo "  2) API Token (Zone:DNS:Edit)"
+        read -rp "Pilih jenis kredensial [1-2]: " cf_type
+
+        if [[ "$cf_type" == "1" ]]; then
+            read -rp "Masukkan Email Cloudflare     : " cf_email
+            read -rp "Masukkan Global API Key       : " cf_key
+            export CF_Email="$cf_email"
+            export CF_Key="$cf_key"
+        else
+            read -rp "Masukkan Cloudflare API Token : " cf_token
+            export CF_Token="$cf_token"
+        fi
+
+        info "Menerbitkan sertifikat Wildcard untuk ${domain} & *.${domain}..."
+        if /root/.acme.sh/acme.sh --issue --dns dns_cf -d "$domain" -d "*.$domain" --force; then
+            issue_ok=1
+        fi
+    else
+        systemctl stop xray 2>/dev/null || true
+        if command -v ufw >/dev/null 2>&1 && ufw status | grep -q "Status: active"; then
+            ufw allow 80/tcp >/dev/null 2>&1 || true
+            ufw allow 443/tcp >/dev/null 2>&1 || true
+        fi
+
+        info "Menerbitkan sertifikat Standalone untuk ${domain}..."
+        if /root/.acme.sh/acme.sh --issue -d "$domain" --standalone --force; then
+            issue_ok=1
+        fi
+    fi
+
+    if [[ "$issue_ok" -eq 1 ]]; then
+        /root/.acme.sh/acme.sh --install-cert -d "$domain" \
             --fullchain-file "$CERT_FILE" \
             --key-file "$KEY_FILE" \
-            --reloadcmd "systemctl restart xray 2>/dev/null || true"
+            --reloadcmd "chmod 644 $CERT_FILE $KEY_FILE && systemctl restart xray 2>/dev/null || true"
+        chmod 644 "$CERT_FILE" "$KEY_FILE"
         echo "$domain" > "$DOMAIN_FILE"
-        info "SSL berhasil diterbitkan untuk domain: ${domain}"
+        info "SSL berhasil diterbitkan dan dipasang untuk: ${domain}"
+        openssl x509 -in "$CERT_FILE" -noout -text | grep -A1 "Subject Alternative Name" || true
     else
-        warn "Penerbitan SSL gagal! Periksa pointing DNS atau port 80."
+        warn "Penerbitan SSL gagal! Periksa pointing DNS, kredensial API, atau port 80."
     fi
-    systemctl start xray 2>/dev/null || true
+
+    systemctl restart xray 2>/dev/null || true
 }
 
 setup_cron_jobs() {
@@ -766,6 +847,7 @@ restore_data() {
     read -rp "Masukkan path lengkap file backup (.tar.gz): " bkp_file
     if [[ -f "$bkp_file" ]]; then
         tar -xzf "$bkp_file" -C /
+        chmod 644 "$CERT_FILE" "$KEY_FILE" 2>/dev/null || true
         restart_services
         info "Restore berhasil."
     else
