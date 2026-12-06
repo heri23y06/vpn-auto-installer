@@ -16,6 +16,7 @@ XRAY_DIR="/etc/xray"
 XRAY_CONF="${XRAY_DIR}/config.json"
 DOMAIN_FILE="${XRAY_DIR}/domain"
 EXP_DB="${XRAY_DIR}/accounts.db"
+CF_ENV="${XRAY_DIR}/cf.env"
 CERT_FILE="/etc/ssl/certs/xray.crt"
 KEY_FILE="/etc/ssl/private/xray.key"
 
@@ -64,7 +65,6 @@ net.core.wmem_max=16777216
 EOF
     sysctl --system >/dev/null 2>&1 || true
 
-    # Batasi log systemd-journald maksimal 50MB & matikan daemon tidak terpakai
     sed -i -E 's/^#?SystemMaxUse=.*/SystemMaxUse=50M/' /etc/systemd/journald.conf 2>/dev/null || true
     journalctl --vacuum-size=50M >/dev/null 2>&1 || true
     systemctl restart systemd-journald >/dev/null 2>&1 || true
@@ -174,7 +174,8 @@ generate_xray_config() {
             -keyout "$KEY_FILE" -out "$CERT_FILE" \
             -subj "/CN=localhost" >/dev/null 2>&1
     fi
-    chmod 644 "$CERT_FILE" "$KEY_FILE" 2>/dev/null || true
+    chmod 644 "$CERT_FILE" 2>/dev/null || true
+    chmod 600 "$KEY_FILE" 2>/dev/null || true
 
     local default_uuid
     default_uuid=$(uuidgen)
@@ -497,7 +498,7 @@ change_domain() {
     echo "  1) HTTP Standalone (Single Domain - Tanpa API Cloudflare)"
     echo "  2) Cloudflare DNS-01 (Support Wildcard *.${domain})"
     read -rp "Pilih metode [1-2]: " ssl_mode
-    ssl_mode=${ssl_mode:-1}
+    ssl_mode=${ssl_mode:-2}
 
     install_acme_and_ssl
     mkdir -p "$XRAY_DIR" /etc/ssl/certs /etc/ssl/private
@@ -507,20 +508,33 @@ change_domain() {
 
     local issue_ok=0
     if [[ "$ssl_mode" == "2" ]]; then
-        echo ""
-        echo "--- Konfigurasi Cloudflare API ---"
-        echo "  1) Global API Key + Email Akun"
-        echo "  2) API Token (Zone:DNS:Edit)"
-        read -rp "Pilih jenis kredensial [1-2]: " cf_type
-
-        if [[ "$cf_type" == "1" ]]; then
-            read -rp "Masukkan Email Cloudflare     : " cf_email
-            read -rp "Masukkan Global API Key       : " cf_key
-            export CF_Email="$cf_email"
-            export CF_Key="$cf_key"
+        if [[ -s "$CF_ENV" ]]; then
+            info "Memuat kredensial Cloudflare tersimpan dari ${CF_ENV}..."
+            set -a
+            # shellcheck disable=SC1090
+            source "$CF_ENV"
+            set +a
         else
-            read -rp "Masukkan Cloudflare API Token : " cf_token
-            export CF_Token="$cf_token"
+            echo ""
+            echo "--- Konfigurasi Cloudflare API ---"
+            echo "  1) API Token (Zone:DNS:Edit - Direkomendasikan)"
+            echo "  2) Global API Key + Email Akun"
+            read -rp "Pilih jenis kredensial [1-2]: " cf_type
+            cf_type=${cf_type:-1}
+
+            if [[ "$cf_type" == "2" ]]; then
+                read -rp "Masukkan Email Cloudflare     : " cf_email
+                read -rp "Masukkan Global API Key       : " cf_key
+                export CF_Email="$cf_email"
+                export CF_Key="$cf_key"
+                printf 'CF_Email="%s"\nCF_Key="%s"\n' "$cf_email" "$cf_key" > "$CF_ENV"
+            else
+                read -rp "Masukkan Cloudflare API Token : " cf_token
+                export CF_Token="$cf_token"
+                printf 'CF_Token="%s"\n' "$cf_token" > "$CF_ENV"
+            fi
+            chmod 600 "$CF_ENV"
+            info "Kredensial disimpan ke ${CF_ENV} untuk penggunaan berikutnya."
         fi
 
         info "Menerbitkan sertifikat Wildcard untuk ${domain} & *.${domain}..."
@@ -544,8 +558,9 @@ change_domain() {
         /root/.acme.sh/acme.sh --install-cert -d "$domain" \
             --fullchain-file "$CERT_FILE" \
             --key-file "$KEY_FILE" \
-            --reloadcmd "chmod 644 $CERT_FILE $KEY_FILE && systemctl restart xray 2>/dev/null || true"
-        chmod 644 "$CERT_FILE" "$KEY_FILE"
+            --reloadcmd "chmod 644 $CERT_FILE && chmod 600 $KEY_FILE && systemctl restart xray 2>/dev/null || true"
+        chmod 644 "$CERT_FILE"
+        chmod 600 "$KEY_FILE"
         echo "$domain" > "$DOMAIN_FILE"
         info "SSL berhasil diterbitkan dan dipasang untuk: ${domain}"
         openssl x509 -in "$CERT_FILE" -noout -text | grep -A1 "Subject Alternative Name" || true
@@ -838,21 +853,37 @@ monitor_vps() {
 }
 
 backup_data() {
-    local bkp_file="/root/vpn-backup-$(date +%Y%m%d-%H%M%S).tar.gz"
-    tar -czf "$bkp_file" /etc/xray /etc/ssl/certs/xray.crt /etc/ssl/private/xray.key /etc/passwd /etc/shadow /etc/group 2>/dev/null || true
+    local fname="vpn-backup-$(date +%Y%m%d-%H%M%S).tar.gz"
+    local bkp_file="/root/${fname}"
+    tar -czf "$bkp_file" /etc/xray /etc/ssl/certs/xray.crt /etc/ssl/private/xray.key /root/.acme.sh 2>/dev/null || true
     info "Backup tersimpan di: ${bkp_file}"
+    read -rp "Buka link HTTP sementara di port 8899? [y/N]: " share
+    if [[ "${share,,}" == "y" ]]; then
+        local pub_ip
+        pub_ip=$(curl -s4 ifconfig.me || hostname -I | awk '{print $1}')
+        ufw allow 8899/tcp >/dev/null 2>&1 || true
+        echo -e "${GREEN}Link Download : http://${pub_ip}:8899/${fname}${NC}"
+        echo -e "${YELLOW}Tekan Ctrl+C setelah selesai restore di VPS baru...${NC}"
+        python3 -m http.server 8899 --directory /root || true
+        ufw delete allow 8899/tcp >/dev/null 2>&1 || true
+        info "Server sementara ditutup & port 8899 dikunci kembali."
+    fi
 }
 
 restore_data() {
-    read -rp "Masukkan path lengkap file backup (.tar.gz): " bkp_file
-    if [[ -f "$bkp_file" ]]; then
-        tar -xzf "$bkp_file" -C /
-        chmod 644 "$CERT_FILE" "$KEY_FILE" 2>/dev/null || true
-        restart_services
-        info "Restore berhasil."
+    read -rp "Masukkan URL link backup (http://...) atau path lokal (.tar.gz): " src
+    if [[ "$src" =~ ^https?:// ]]; then
+        curl -fsSL "$src" | tar -xz -C / || { warn "Gagal mengunduh/ekstrak dari URL."; return 1; }
+    elif [[ -f "$src" ]]; then
+        tar -xzf "$src" -C /
     else
-        warn "File backup tidak ditemukan."
+        warn "Sumber backup tidak valid atau file tidak ditemukan."
+        return 1
     fi
+    chmod 644 "$CERT_FILE" 2>/dev/null || true
+    chmod 600 "$KEY_FILE" "$CF_ENV" 2>/dev/null || true
+    restart_services
+    info "Restore berhasil & layanan sudah di-restart."
 }
 
 speedtest_vps() {
