@@ -572,7 +572,7 @@ change_domain() {
 }
 
 setup_cron_jobs() {
-    info "Mengatur auto-reboot harian (04:00) dan pembersih akun expired (00:05)..."
+    info "Mengatur auto-reboot (04:00), pembersih akun (00:05), dan auto-backup Telegram (02:00)..."
     cat >/usr/local/bin/vpn-cleaner <<'EOF'
 #!/usr/bin/env bash
 TODAY=$(date +%Y-%m-%d)
@@ -608,10 +608,52 @@ fi
 EOF
     chmod +x /usr/local/bin/vpn-cleaner
 
+    cat >/usr/local/bin/auto-backup-tg <<'EOF'
+#!/usr/bin/env bash
+CONF="/etc/vpn-backup/telegram.conf"
+LOG_FILE="/etc/vpn-backup/tg_history.log"
+DOMAIN_FILE="/etc/xray/domain"
+MAX_AGE=$((14 * 86400))
+NOW=$(date +%s)
+
+[[ ! -f "$CONF" ]] && exit 0
+source "$CONF"
+touch "$LOG_FILE"
+
+FNAME="vpn-backup-$(date +%Y%m%d-%H%M%S).tar.gz"
+BKP_FILE="/root/${FNAME}"
+tar -czf "$BKP_FILE" /etc/xray /etc/ssl/certs/xray.crt /etc/ssl/private/xray.key /root/.acme.sh /etc/vpn-backup 2>/dev/null || true
+
+RESP=$(curl -s -F document=@"$BKP_FILE" \
+    -F caption="📦 Auto Backup $(hostname) | $(cat "$DOMAIN_FILE" 2>/dev/null || echo '-') | $(date '+%Y-%m-%d %H:%M')" \
+    "https://api.telegram.org/bot${BOT_TOKEN}/sendDocument?chat_id=${CHAT_ID}")
+MSG_ID=$(echo "$RESP" | jq -r '.result.message_id // empty')
+
+if [[ -n "$MSG_ID" ]]; then
+    echo "${NOW}|${MSG_ID}" >> "$LOG_FILE"
+fi
+
+rm -f "$BKP_FILE"
+
+TMP_LOG="${LOG_FILE}.tmp"
+> "$TMP_LOG"
+while IFS="|" read -r TS OLD_ID; do
+    [[ -z "$TS" ]] && continue
+    if (( NOW - TS > MAX_AGE )); then
+        curl -s "https://api.telegram.org/bot${BOT_TOKEN}/deleteMessage?chat_id=${CHAT_ID}&message_id=${OLD_ID}" >/dev/null
+    else
+        echo "${TS}|${OLD_ID}" >> "$TMP_LOG"
+    fi
+done < "$LOG_FILE"
+mv "$TMP_LOG" "$LOG_FILE"
+EOF
+    chmod +x /usr/local/bin/auto-backup-tg
+
     cat >/etc/cron.d/vpn-maintenance <<'EOF'
 SHELL=/bin/bash
 PATH=/usr/local/sbin:/usr/local/bin:/sbin:/bin:/usr/sbin:/usr/bin
 5 0 * * * root /usr/local/bin/vpn-cleaner >/dev/null 2>&1
+0 2 * * * root /usr/local/bin/auto-backup-tg >/dev/null 2>&1
 0 4 * * * root /sbin/reboot
 EOF
     systemctl restart cron 2>/dev/null || service cron restart 2>/dev/null || true
@@ -852,11 +894,75 @@ monitor_vps() {
     fi
 }
 
+setup_telegram_backup() {
+    mkdir -p /etc/vpn-backup
+    echo -e "${CYAN}=== Setup Backup Telegram (Auto-Hapus >14 Hari) ===${NC}"
+    read -rp "Masukkan Bot Token Telegram : " tg_token
+    read -rp "Masukkan Chat ID Telegram   : " tg_chat
+    if [[ -z "$tg_token" || -z "$tg_chat" ]]; then
+        warn "Token atau Chat ID tidak boleh kosong."
+        return 1
+    fi
+    cat > /etc/vpn-backup/telegram.conf << EOF
+BOT_TOKEN="${tg_token}"
+CHAT_ID="${tg_chat}"
+EOF
+    chmod 600 /etc/vpn-backup/telegram.conf
+    info "Konfigurasi Telegram tersimpan di /etc/vpn-backup/telegram.conf"
+}
+
+send_backup_tg() {
+    local bkp_file="$1"
+    local conf="/etc/vpn-backup/telegram.conf"
+    local log_file="/etc/vpn-backup/tg_history.log"
+    local max_age=$((14 * 86400))
+    local now
+    now=$(date +%s)
+
+    if [[ ! -f "$conf" ]]; then
+        setup_telegram_backup || return 1
+    fi
+    source "$conf"
+    touch "$log_file"
+
+    local resp msg_id
+    resp=$(curl -s -F document=@"$bkp_file" \
+        -F caption="📦 Backup $(hostname) | $(cat "$DOMAIN_FILE" 2>/dev/null || echo '-') | $(date '+%Y-%m-%d %H:%M')" \
+        "https://api.telegram.org/bot${BOT_TOKEN}/sendDocument?chat_id=${CHAT_ID}")
+    msg_id=$(echo "$resp" | jq -r '.result.message_id // empty')
+
+    if [[ -n "$msg_id" ]]; then
+        echo "${now}|${msg_id}" >> "$log_file"
+        info "Backup terkirim ke Telegram (Msg ID: ${msg_id})."
+    else
+        warn "Gagal kirim ke Telegram: ${resp}"
+    fi
+
+    # Auto-hapus pesan backup Telegram yang umurnya > 14 hari
+    local tmp_log="${log_file}.tmp"
+    > "$tmp_log"
+    while IFS="|" read -r ts old_id; do
+        [[ -z "$ts" ]] && continue
+        if (( now - ts > max_age )); then
+            curl -s "https://api.telegram.org/bot${BOT_TOKEN}/deleteMessage?chat_id=${CHAT_ID}&message_id=${old_id}" >/dev/null
+        else
+            echo "${ts}|${old_id}" >> "$tmp_log"
+        fi
+    done < "$log_file"
+    mv "$tmp_log" "$log_file"
+}
+
 backup_data() {
     local fname="vpn-backup-$(date +%Y%m%d-%H%M%S).tar.gz"
     local bkp_file="/root/${fname}"
-    tar -czf "$bkp_file" /etc/xray /etc/ssl/certs/xray.crt /etc/ssl/private/xray.key /root/.acme.sh 2>/dev/null || true
+    tar -czf "$bkp_file" /etc/xray /etc/ssl/certs/xray.crt /etc/ssl/private/xray.key /root/.acme.sh /etc/vpn-backup 2>/dev/null || true
     info "Backup tersimpan di: ${bkp_file}"
+
+    read -rp "Kirim backup ke Bot Telegram (auto-hapus >14 hari)? [Y/n]: " send_tg
+    if [[ "${send_tg,,}" != "n" ]]; then
+        send_backup_tg "$bkp_file"
+    fi
+
     read -rp "Buka link HTTP sementara di port 8899? [y/N]: " share
     if [[ "${share,,}" == "y" ]]; then
         local pub_ip
@@ -871,7 +977,39 @@ backup_data() {
 }
 
 restore_data() {
-    read -rp "Masukkan URL link backup (http://...) atau path lokal (.tar.gz): " src
+    local files=()
+    mapfile -t files < <(ls -1t /root/*.tar.gz 2>/dev/null)
+    local src=""
+
+    if [[ ${#files[@]} -gt 0 ]]; then
+        echo -e "${CYAN}Daftar file backup di /root/ (terbaru di atas):${NC}"
+        local i=1
+        for f in "${files[@]}"; do
+            local sz
+            sz=$(du -h "$f" | awk '{print $1}')
+            echo "  ${i}. $(basename "$f") (${sz})"
+            ((i++))
+        done
+        echo "  0. Input manual (URL http://... atau path file lain)"
+        echo "  b. Batal / kembali ke menu"
+        read -rp "Pilih nomor [0-${#files[@]}/b]: " choice
+
+        if [[ "${choice,,}" == "b" ]]; then
+            return 0
+        elif [[ "$choice" =~ ^[0-9]+$ ]] && (( choice >= 1 && choice <= ${#files[@]} )); then
+            src="${files[$((choice - 1))]}"
+            info "Memilih file: ${src}"
+        elif [[ "$choice" == "0" ]]; then
+            read -rp "Masukkan URL link backup (http://...) atau path lokal (.tar.gz): " src
+        else
+            warn "Pilihan tidak valid."
+            return 1
+        fi
+    else
+        warn "Tidak ditemukan file .tar.gz di /root/."
+        read -rp "Masukkan URL link backup (http://...) atau path lokal (.tar.gz): " src
+    fi
+
     if [[ "$src" =~ ^https?:// ]]; then
         curl -fsSL "$src" | tar -xz -C / || { warn "Gagal mengunduh/ekstrak dari URL."; return 1; }
     elif [[ -f "$src" ]]; then
@@ -881,7 +1019,7 @@ restore_data() {
         return 1
     fi
     chmod 644 "$CERT_FILE" 2>/dev/null || true
-    chmod 600 "$KEY_FILE" "$CF_ENV" 2>/dev/null || true
+    chmod 600 "$KEY_FILE" "$CF_ENV" /etc/vpn-backup/telegram.conf 2>/dev/null || true
     restart_services
     info "Restore berhasil & layanan sudah di-restart."
 }
