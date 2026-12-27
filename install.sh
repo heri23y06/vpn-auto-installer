@@ -1003,7 +1003,7 @@ restore_data() {
             read -rp "Masukkan URL link backup (http://...) atau path lokal (.tar.gz): " src
         else
             warn "Pilihan tidak valid."
-            return 1
+            return 0
         fi
     else
         warn "Tidak ditemukan file .tar.gz di /root/."
