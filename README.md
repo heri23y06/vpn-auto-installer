@@ -23,10 +23,12 @@ Jalankan perintah berikut sebagai `root` untuk menghapus seluruh layanan dan kon
 
 ```bash
 bash <(curl -fsSL [https://raw.githubusercontent.com/heri23y06/vpn-auto-installer/main/uninstall.sh](https://raw.githubusercontent.com/heri23y06/vpn-auto-installer/main/uninstall.sh))
+```
 
-## 🔧 Cara Install
+## 🚀 Cara Install
 
 Jalankan perintah berikut sebagai `root` pada VPS bersih:
 
 ```bash
-wget -O /usr/local/bin/vpn-menu [https://raw.githubusercontent.com/heri23y06/vpn-auto-installer/main/install.sh](https://raw.githubusercontent.com/heri23y06/vpn-auto-installer/main/install.sh) && chmod +x /usr/local/bin/vpn-menu && vpn-menu
+wget -O /usr/local/bin/vpn-menu [https://raw.githubusercontent.com/heri23y06/vpn-auto-installer/main/install.sh](https://raw.githubusercontent.com/heri23y06/vpn-auto-installer/main/install.sh) && chmod +x /usr/local/bin/vpn-menu && bash /usr/local/bin/vpn-menu --install
+```
