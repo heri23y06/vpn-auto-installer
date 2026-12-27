@@ -22,7 +22,7 @@ Script auto-installer layanan tunneling serba-guna yang ringan dan dioptimalkan 
 Jalankan perintah berikut sebagai `root` untuk menghapus seluruh layanan dan konfigurasi dengan aman:
 
 ```bash
-bash <(curl -fsSL [https://raw.githubusercontent.com/heri23y06/vpn-auto-installer/main/uninstall.sh](https://raw.githubusercontent.com/heri23y06/vpn-auto-installer/main/uninstall.sh))
+bash <(curl -fsSL [https://raw.githubusercontent.com/heri23y06/vpn-auto-installer/main/Uninstall.sh](https://raw.githubusercontent.com/heri23y06/vpn-auto-installer/main/Uninstall.sh))
 ```
 
 ## 🚀 Cara Install
