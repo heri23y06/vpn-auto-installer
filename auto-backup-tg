@@ -1,0 +1,40 @@
+#!/bin/bash
+CONF="/etc/vpn-backup/telegram.conf"
+LOG_FILE="/etc/vpn-backup/tg_history.log"
+DOMAIN_FILE="/etc/xray/domain"
+MAX_AGE=$((14 * 86400))
+NOW=$(date +%s)
+
+[[ ! -f "$CONF" ]] && exit 1
+source "$CONF"
+touch "$LOG_FILE"
+
+FNAME="vpn-backup-$(date +%Y%m%d-%H%M%S).tar.gz"
+BKP_FILE="/root/${FNAME}"
+tar -czf "$BKP_FILE" /etc/xray /etc/ssl/certs/xray.crt /etc/ssl/private/xray.key /root/.acme.sh /etc/vpn-backup 2>/dev/null || true
+
+# Kirim ke Telegram
+RESP=$(curl -s -F document=@"$BKP_FILE" \
+    -F caption="📦 Auto Backup $(hostname) | $(cat "$DOMAIN_FILE" 2>/dev/null || echo '-') | $(date '+%Y-%m-%d %H:%M')" \
+    "https://api.telegram.org/bot${BOT_TOKEN}/sendDocument?chat_id=${CHAT_ID}")
+MSG_ID=$(echo "$RESP" | jq -r '.result.message_id // empty')
+
+if [[ -n "$MSG_ID" ]]; then
+    echo "${NOW}|${MSG_ID}" >> "$LOG_FILE"
+fi
+
+# Hapus file sementara di lokal biar disk VPS tetap lega
+rm -f "$BKP_FILE"
+
+# Auto-hapus pesan Telegram yang umurnya > 14 hari
+TMP_LOG="${LOG_FILE}.tmp"
+> "$TMP_LOG"
+while IFS="|" read -r TS OLD_ID; do
+    [[ -z "$TS" ]] && continue
+    if (( NOW - TS > MAX_AGE )); then
+        curl -s "https://api.telegram.org/bot${BOT_TOKEN}/deleteMessage?chat_id=${CHAT_ID}&message_id=${OLD_ID}" >/dev/null
+    else
+        echo "${TS}|${OLD_ID}" >> "$TMP_LOG"
+    fi
+done < "$LOG_FILE"
+mv "$TMP_LOG" "$LOG_FILE"
